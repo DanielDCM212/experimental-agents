@@ -31,7 +31,7 @@ from diagram_agent.orchestrator import (  # noqa: E402
     _strip_diagram_source,
     normalize_format,
 )
-from diagram_agent.validate import LoopExitGate  # noqa: E402
+from diagram_agent.validate import LoopExitGate, is_validation_failure  # noqa: E402
 
 
 def _user_content(text: str) -> Content:
@@ -210,7 +210,55 @@ def test_loop_exit_gate_escalates_only_when_valid():
     }
     events = asyncio.run(_run_gate(invalid_state))
     assert len(events) == 1 and events[0].actions.escalate is False
-    print("PASS: loop exit gate escalates only on valid=True")
+
+    # Severity-aware: warnings alone must NOT fail the pipeline (observed
+    # live: the validator rejected valid diagrams over stylistic warnings).
+    warning_state = {
+        state_keys.VALIDATION_RESULT: {
+            "valid": False,
+            "errors": [{"message": "style nit", "severity": "warning"}],
+        }
+    }
+    events = asyncio.run(_run_gate(warning_state))
+    assert len(events) == 1 and events[0].actions.escalate is True, (
+        "warnings-only judgment must exit the loop as a success"
+    )
+    print("PASS: loop exit gate escalates on valid or warnings-only")
+
+
+def test_is_validation_failure_severity_rules():
+    assert not is_validation_failure({"valid": True, "errors": []})
+    assert not is_validation_failure(
+        {"valid": False, "errors": [{"message": "m", "severity": "warning"}]}
+    )
+    assert is_validation_failure(
+        {"valid": False, "errors": [{"message": "m", "severity": "fatal"}]}
+    )
+    assert is_validation_failure({"valid": False, "errors": []}), (
+        "invalid with no detail stays a failure, conservatively"
+    )
+    assert is_validation_failure(None)
+    print("PASS: is_validation_failure severity rules")
+
+
+def test_warning_only_judgment_still_commits():
+    clean = "sequenceDiagram\n    participant A as a-service\n    A->>A: noop"
+    state = {
+        state_keys.CURRENT_FORMAT: "mermaid",
+        state_keys.GENERATED_CANDIDATE: clean,
+        state_keys.VALIDATION_RESULT: {
+            "valid": False,
+            "errors": [{"message": "stylistic opinion", "severity": "warning"}],
+        },
+        state_keys.CACHE_KEY: "k-warn",
+    }
+    ctx = _ctx(state)
+    result = _after_agent_commit_and_cache(ctx)
+    assert state[state_keys.CURRENT_DIAGRAM] == clean, (
+        "a warnings-only judgment must not block the commit"
+    )
+    assert result.parts[0].text == clean
+    print("PASS: warnings-only judgment still commits the diagram")
 
 
 def test_cache_round_trip_and_commit():
@@ -627,6 +675,8 @@ if __name__ == "__main__":
     test_format_normalization()
     test_before_callback_clears_stale_loop_state()
     test_loop_exit_gate_escalates_only_when_valid()
+    test_is_validation_failure_severity_rules()
+    test_warning_only_judgment_still_commits()
     test_cache_round_trip_and_commit()
     test_successful_commit_auto_resolves_plan_mode()
     test_repair_exhausted_fallback_preserves_current_diagram()

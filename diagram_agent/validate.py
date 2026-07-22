@@ -54,6 +54,20 @@ sequenceDiagram
     Mobile->>Api: request
     Api->>Auth: validate
 
+VALID -- boxed and unboxed participants coexisting; a participant does NOT
+have to be inside any box, and which box a participant belongs to is a layout
+choice, never a syntax error:
+sequenceDiagram
+    participant Mobile as mobile-app
+    box internal-network
+        participant Api as api-gateway
+    end
+    participant Auth as auth-service
+    participant Db as orders-db
+    Mobile->>Api: request
+    Api->>Auth: validate
+    Auth->>Db: read session
+
 INVALID -- a `box` opened but never closed with `end`:
 sequenceDiagram
     box AWS
@@ -213,6 +227,24 @@ _CALIBRATIONS = {
 }
 
 
+def is_validation_failure(result: dict | None) -> bool:
+    """True only when validation should fail the pipeline.
+
+    Severity-aware (observed live: the validator rejected valid diagrams over
+    stylistic 'warnings'): only fatal errors fail. valid=false with nothing
+    but warnings passes -- the judgment is heuristic, and with the
+    last-known-good fallback in place a false fail costs more than a false
+    pass. valid=false with no errors listed stays a failure, conservatively.
+    """
+    result = result or {}
+    if result.get("valid"):
+        return False
+    errors = result.get("errors") or []
+    if not errors:
+        return True
+    return any(e.get("severity") == "fatal" for e in errors)
+
+
 def _build_instruction(ctx: ReadonlyContext) -> str:
     fmt = ctx.state.get(state_keys.CURRENT_FORMAT, "drawio")
     calibration = _CALIBRATIONS.get(fmt, DRAWIO_CALIBRATION)
@@ -225,8 +257,19 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
         "engineer would proofread it.",
         calibration,
         "Candidate to judge:\n" + candidate,
-        "Report every syntax problem you find. If genuinely nothing is wrong, "
-        "return valid=true with an empty errors list.",
+        "Report only REAL syntax problems:\n"
+        "- Every error message MUST quote the exact offending line from the "
+        "candidate, copied verbatim. If you cannot point to a specific line "
+        "that breaks a rule, do not report the error.\n"
+        "- Never report style or layout opinions as errors: whether a "
+        "participant is inside a box, which box it is in, ordering "
+        "preferences, naming choices -- none of these are errors as long as "
+        "the syntax rules hold.\n"
+        "- severity is \"fatal\" only for problems that would break "
+        "rendering; use \"warning\" for anything less certain.\n"
+        "- If genuinely nothing is wrong, or you are unsure whether "
+        "something is wrong, return valid=true with an empty errors list -- "
+        "a false alarm is worse than a miss here.",
     ])
 
 
@@ -254,7 +297,7 @@ class LoopExitGate(BaseAgent):
         self, ctx: InvocationContext
     ) -> AsyncGenerator[Event, None]:
         result = ctx.session.state.get(state_keys.VALIDATION_RESULT) or {}
-        is_valid = bool(result.get("valid"))
+        is_valid = not is_validation_failure(result)
         fmt = ctx.session.state.get(state_keys.CURRENT_FORMAT, "unknown")
         attempt = ctx.session.state.get(state_keys.REPAIR_ATTEMPTS, 0) + 1
         ctx.session.state[state_keys.REPAIR_ATTEMPTS] = attempt

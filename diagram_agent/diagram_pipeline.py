@@ -11,7 +11,11 @@ from diagram_agent import state_keys
 from diagram_agent.cache import compute_cache_key
 from diagram_agent.extract import extract_diagram_source
 from diagram_agent.generate import build_generate_agent
-from diagram_agent.validate import LoopExitGate, build_validator_agent
+from diagram_agent.validate import (
+    LoopExitGate,
+    build_validator_agent,
+    is_validation_failure,
+)
 from diagram_agent.workflow_agents import RepairLoop
 
 MAX_REPAIR_ITERATIONS = 3
@@ -51,7 +55,7 @@ def _before_agent_check_cache(callback_context):
 def _after_agent_commit_and_cache(callback_context):
     ctx = callback_context
     result = ctx.state.get(state_keys.VALIDATION_RESULT) or {}
-    if not result.get("valid"):
+    if is_validation_failure(result):
         # Repair exhausted without success: current_diagram is left
         # untouched (last-known-good fallback), and the tool's return text
         # is overridden here so the Orchestrator has something honest to

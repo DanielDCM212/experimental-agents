@@ -33,6 +33,7 @@ from diagram_agent.diagram_pipeline import build_diagram_generation_loop
 from diagram_agent.grounded_generation import build_grounded_diagram_pipeline
 from diagram_agent.knowledge_connector import build_knowledge_connector_tool
 from diagram_agent.schemas import PlanTurnDecision, RouteDecision
+from diagram_agent.validate import is_validation_failure
 
 CLASSIFIER_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
 RESPONDER_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
@@ -457,8 +458,8 @@ class RecipeRouter(BaseAgent):
         tc = Context(ctx, event_actions=actions)
         tc.state[state_keys.ROUTED_REQUEST] = request
         result = await tool.run_async(args={"request": request}, tool_context=tc)
-        valid = bool(
-            (tc.state.get(state_keys.VALIDATION_RESULT) or {}).get("valid")
+        valid = not is_validation_failure(
+            tc.state.get(state_keys.VALIDATION_RESULT)
         )
         return str(result), valid, actions
 
