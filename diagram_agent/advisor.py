@@ -18,7 +18,7 @@ from diagram_agent import state_keys
 from diagram_agent.knowledge_connector import build_knowledge_connector_tool
 from diagram_agent.schemas import AdvisorTurn
 
-ADVISOR_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")  # open question (doc §9): may warrant a stronger-reasoning model than Generate
+ADVISOR_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")  # open question (doc §9): may warrant a stronger-reasoning model than Generate
 
 
 def _build_instruction(ctx: ReadonlyContext) -> str:

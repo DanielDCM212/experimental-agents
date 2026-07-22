@@ -1,7 +1,7 @@
 from google.adk.agents import Agent
 from google.adk.models.lite_llm import LiteLlm
 
-KNOWLEDGE_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+KNOWLEDGE_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")
 
 PROJECT_1_FACTS = """
 Project 1 architecture facts:

@@ -1,6 +1,6 @@
 """Code-enforced extraction of pure diagram source from Generate's raw output.
 
-The Generate model (llama3.1:8b) has been observed decorating its candidates
+The Generate model (gemma3:12b) has been observed decorating its candidates
 with prose: markdown fences, "sequenceDiagram:" pseudo-headers, and repair
 narration appended after the code ("fixed errors: add postgres / ..."). The
 AI validator is supposed to reject that but does not reliably. This module is

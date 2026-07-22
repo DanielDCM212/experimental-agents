@@ -21,7 +21,7 @@ from diagram_agent.schemas import ValidationResult
 
 logger = logging.getLogger("diagram_agent.validate")
 
-VALIDATE_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+VALIDATE_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")
 
 MERMAID_CALIBRATION = """
 Calibration examples for judging Mermaid sequence diagrams.

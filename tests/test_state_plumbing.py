@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from google.genai.types import Content, Part  # noqa: E402
+from google.genai.types import Blob, Content, Part  # noqa: E402
 
 from diagram_agent import state_keys  # noqa: E402
 from diagram_agent.cache import compute_cache_key  # noqa: E402
@@ -58,9 +58,11 @@ class _FakePipelineTool:
         self.text = text
         self.valid = valid
         self.requests: list[str] = []
+        self.calls: list[dict] = []
 
     async def run_async(self, *, args, tool_context):
         self.requests.append(args["request"])
+        self.calls.append(dict(args))
         tool_context.state.update(
             {state_keys.VALIDATION_RESULT: {"valid": self.valid, "errors": []}}
         )
@@ -104,6 +106,16 @@ class _FakeResponder:
         yield _model_event(self.name, "summary of the change")
 
 
+class _FakeTranscriberTool:
+    def __init__(self, inventory: str = "COMPONENTS:\n- web\nEDGES:\n- web -> db\nGROUPS:\n- none"):
+        self.inventory = inventory
+        self.calls: list[dict] = []
+
+    async def run_async(self, *, args, tool_context):
+        self.calls.append(dict(args))
+        return self.inventory
+
+
 def _router(
     state: dict,
     *,
@@ -111,6 +123,7 @@ def _router(
     grounded=None,
     knowledge=None,
     advisor=None,
+    transcriber=None,
 ):
     router = RecipeRouter(
         name="orchestrator",
@@ -119,6 +132,7 @@ def _router(
         knowledge_tool=knowledge or _FakeKnowledgeTool(),
         inline_tool=inline or _FakePipelineTool(),
         grounded_tool=grounded or _FakePipelineTool(),
+        transcriber_tool=transcriber or _FakeTranscriberTool(),
     )
     return router, _ctx(state)
 
@@ -555,6 +569,66 @@ def test_main_diagram_dispatch_routes_by_recipe_and_sets_format():
     print("PASS: diagram dispatch routes by recipe and sets format in code")
 
 
+def _image_content(text: str, data: bytes) -> Content:
+    return Content(
+        role="user",
+        parts=[
+            Part(text=text),
+            Part(inline_data=Blob(mime_type="image/png", data=data)),
+        ],
+    )
+
+
+def test_cache_key_includes_attached_images():
+    text_only = _user_content("replicate this diagram")
+    with_img_a = _image_content("replicate this diagram", b"png-bytes-A")
+    with_img_b = _image_content("replicate this diagram", b"png-bytes-B")
+
+    k_text = compute_cache_key(text_only, None, None)
+    k_a = compute_cache_key(with_img_a, None, None)
+    k_b = compute_cache_key(with_img_b, None, None)
+    assert k_text != k_a, "an attached image must change the cache key"
+    assert k_a != k_b, "two different images with the same caption must not collide"
+    assert k_a == compute_cache_key(_image_content("replicate this diagram", b"png-bytes-A"), None, None)
+    print("PASS: cache key includes attached images")
+
+
+def test_pipeline_receives_image_attachments_and_transcript():
+    inline = _FakePipelineTool()
+    transcriber = _FakeTranscriberTool(
+        inventory="COMPONENTS:\n- mobile-app\nEDGES:\n- mobile-app -> api-gateway\nGROUPS:\n- vpc: api-gateway"
+    )
+    router, ctx = _router({}, inline=inline, transcriber=transcriber)
+    ctx.user_content = _image_content("replicate this diagram", b"png-bytes")
+    _run(
+        router._dispatch_main(
+            ctx, {"recipe": "diagram_inline", "request": "Replicate the provided diagram."}
+        )
+    )
+    # Perception ran first, with the image.
+    assert len(transcriber.calls) == 1
+    assert transcriber.calls[0]["attachments"][0].inline_data.data == b"png-bytes"
+    # The pipeline got the image AND the transcribed inventory in the request.
+    call = inline.calls[-1]
+    assert "attachments" in call, "the image must be forwarded to the pipeline"
+    assert call["attachments"][0].inline_data.data == b"png-bytes"
+    assert "mobile-app -> api-gateway" in call["request"], (
+        "the transcribed inventory must be embedded in the pipeline request"
+    )
+    assert "vpc: api-gateway" in call["request"]
+    assert ctx.session.state[state_keys.ROUTED_REQUEST] == "Replicate the provided diagram.", (
+        "the responder-facing request stays the short original"
+    )
+
+    # Text-only turns keep the plain path: no transcription, no attachments.
+    router2, ctx2 = _router({}, inline=inline, transcriber=transcriber)
+    _run(router2._dispatch_main(ctx2, {"recipe": "diagram_inline", "request": "web calls api"}))
+    assert len(transcriber.calls) == 1, "no transcription for text-only turns"
+    assert "attachments" not in inline.calls[-1]
+    assert inline.calls[-1]["request"] == "web calls api"
+    print("PASS: image turns get transcription + attachments, text-only stays plain")
+
+
 def test_strip_diagram_source():
     diagram = "sequenceDiagram\n    participant A as a-service\n    A->>A: noop"
 
@@ -693,6 +767,8 @@ if __name__ == "__main__":
     test_main_knowledge_question_dispatch()
     test_main_discussion_enters_plan_mode_and_runs_advisor()
     test_main_diagram_dispatch_routes_by_recipe_and_sets_format()
+    test_cache_key_includes_attached_images()
+    test_pipeline_receives_image_attachments_and_transcript()
     test_strip_diagram_source()
     test_strip_dot_code_leak()
     test_responder_leak_is_sanitized()

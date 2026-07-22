@@ -14,7 +14,7 @@ from google.genai.types import Content, GenerateContentConfig, Part
 from diagram_agent import state_keys
 from diagram_agent.extract import extract_diagram_source
 
-GENERATE_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+GENERATE_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")
 
 MERMAID_SYNTAX_GUIDE = """
 Target syntax: Mermaid sequence diagrams. Follow this style exactly.
@@ -74,9 +74,14 @@ Rules:
   * Every `box` is closed by exactly one matching `end`.
 - The examples above illustrate SYNTAX only. Never copy their participant
   names, labels, or group labels into your output. Only create a box when
-  the request (or the background knowledge you were given) explicitly
-  mentions a grouping -- a cloud provider, a network boundary, a team. If
-  no grouping is mentioned, declare all participants without any box.
+  the request, the background knowledge you were given, or an attached
+  image/its transcription mentions a grouping -- a cloud provider, a network
+  boundary, a team. Groups drawn in an attached image count as explicitly
+  requested. If no grouping is mentioned anywhere, declare all participants
+  without any box.
+- If the request contains a transcription of an attached image, that
+  transcription is the source of truth: reproduce EVERY component, EVERY
+  edge, and EVERY group it lists -- omitting any of them is an error.
 - Output ONLY the diagram code. No markdown code fences, no commentary before or after.
 """.strip()
 
@@ -128,9 +133,14 @@ Rules:
   container either endpoint sits in.
 - The examples above illustrate SYNTAX only. Never copy their node names,
   labels, or container labels into your output. Only create a container when
-  the request (or the background knowledge you were given) explicitly
-  mentions a grouping -- a cloud provider, a network boundary, a team. If no
-  grouping is mentioned, keep every node parented to "1" with no container.
+  the request, the background knowledge you were given, or an attached
+  image/its transcription mentions a grouping -- a cloud provider, a network
+  boundary, a team. Groups drawn in an attached image count as explicitly
+  requested. If no grouping is mentioned anywhere, keep every node parented
+  to "1" with no container.
+- If the request contains a transcription of an attached image, that
+  transcription is the source of truth: reproduce EVERY component, EVERY
+  edge, and EVERY group it lists -- omitting any of them is an error.
 - Output ONLY the XML. No markdown code fences, no commentary before or after.
 """.strip()
 

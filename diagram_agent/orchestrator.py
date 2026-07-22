@@ -31,12 +31,14 @@ from diagram_agent import state_keys
 from diagram_agent.advisor import build_advisor
 from diagram_agent.diagram_pipeline import build_diagram_generation_loop
 from diagram_agent.grounded_generation import build_grounded_diagram_pipeline
+from diagram_agent.image_transcriber import build_image_transcriber
 from diagram_agent.knowledge_connector import build_knowledge_connector_tool
+from diagram_agent.multimodal_tool import MultimodalAgentTool
 from diagram_agent.schemas import PlanTurnDecision, RouteDecision
 from diagram_agent.validate import is_validation_failure
 
-CLASSIFIER_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
-RESPONDER_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+CLASSIFIER_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")
+RESPONDER_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")
 
 _VALID_FORMATS = {"mermaid", "drawio"}
 _FORMAT_ALIASES = {"draw.io": "drawio", "xml": "drawio"}
@@ -63,6 +65,15 @@ def _content_text(content) -> str:
     if content is None or not getattr(content, "parts", None):
         return ""
     return "".join(p.text or "" for p in content.parts if getattr(p, "text", None))
+
+
+def _image_parts(content) -> list:
+    """Binary parts (e.g. a pasted PNG) from the user's turn, to be forwarded
+    to the diagram pipeline -- observed live: without this, 'replicate this
+    diagram' + image reached Generate as text only and it hallucinated."""
+    if content is None or not getattr(content, "parts", None):
+        return []
+    return [p for p in content.parts if getattr(p, "inline_data", None)]
 
 
 def _model_event(author: str, text: str, actions: EventActions | None = None) -> Event:
@@ -323,6 +334,7 @@ class RecipeRouter(BaseAgent):
     knowledge_tool: Any = None
     inline_tool: Any = None
     grounded_tool: Any = None
+    transcriber_tool: Any = None
 
     async def _run_async_impl(
         self, ctx: InvocationContext
@@ -453,11 +465,44 @@ class RecipeRouter(BaseAgent):
     async def _run_pipeline(
         self, ctx: InvocationContext, tool: AgentTool, request: str
     ) -> tuple[str, bool, EventActions]:
-        """Runs a diagram pipeline AgentTool from code; returns (text, valid, actions)."""
+        """Runs a diagram pipeline AgentTool from code; returns (text, valid, actions).
+
+        When the user's turn carries an image, perception is split from
+        serialization: the transcriber turns the image into an exhaustive
+        component/edge/group inventory first, and Generate receives that
+        inventory in the request text (plus the image itself for
+        cross-checking) -- observed live that a single vision+serialize pass
+        yields labels without edges or groups.
+        """
         actions = EventActions()
         tc = Context(ctx, event_actions=actions)
         tc.state[state_keys.ROUTED_REQUEST] = request
-        result = await tool.run_async(args={"request": request}, tool_context=tc)
+        args: dict = {"request": request}
+        attachments = _image_parts(ctx.user_content)
+        if attachments:
+            inventory = str(
+                await self.transcriber_tool.run_async(
+                    args={
+                        "request": (
+                            "Transcribe the attached diagram image into the "
+                            "complete inventory, exactly as instructed."
+                        ),
+                        "attachments": list(attachments),
+                    },
+                    tool_context=tc,
+                )
+            ).strip()
+            if inventory:
+                args["request"] = (
+                    f"{request}\n\n"
+                    "The attached image is the source of truth. A "
+                    "transcription of everything visible in it follows -- "
+                    "reproduce EVERY component, EVERY edge, and EVERY group "
+                    "it lists:\n"
+                    f"{inventory}"
+                )
+            args["attachments"] = attachments
+        result = await tool.run_async(args=args, tool_context=tc)
         valid = not is_validation_failure(
             tc.state.get(state_keys.VALIDATION_RESULT)
         )
@@ -560,6 +605,7 @@ def build_orchestrator() -> RecipeRouter:
         advisor=advisor,
         responder=responder,
         knowledge_tool=build_knowledge_connector_tool(),
-        inline_tool=AgentTool(agent=inline_pipeline),
-        grounded_tool=AgentTool(agent=grounded_pipeline),
+        inline_tool=MultimodalAgentTool(agent=inline_pipeline),
+        grounded_tool=MultimodalAgentTool(agent=grounded_pipeline),
+        transcriber_tool=MultimodalAgentTool(agent=build_image_transcriber()),
     )

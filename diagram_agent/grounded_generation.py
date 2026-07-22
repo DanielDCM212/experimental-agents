@@ -16,7 +16,7 @@ from diagram_agent.diagram_pipeline import build_diagram_generation_loop
 from diagram_agent.knowledge_connector import build_knowledge_connector_tool
 from diagram_agent.workflow_agents import SequentialPipeline
 
-GROUND_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+GROUND_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")
 MAX_GROUNDING_DRILLDOWNS = 3
 
 
