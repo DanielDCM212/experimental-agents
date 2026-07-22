@@ -1,156 +1,532 @@
-"""Orchestrator (§2/§4): a coordinator LlmAgent holding every capability as
-an AgentTool, classifying each turn into a fixed recipe and dispatching --
-never improvising an open-ended sequence of steps. AgentTool (not sub_agents
-transfer) is deliberate: a single turn can span capabilities (look something
-up, then diagram it), and AgentTool lets the Orchestrator stay in control and
-chain calls, where a transfer would hand control away permanently.
+"""Orchestrator (§2/§4): AI classifies, code dispatches.
+
+The previous design was a coordinator LlmAgent holding every capability as a
+tool, steered by prose recipes -- and the recipes kept being violated under
+multi-turn pressure (three separate code-enforced patches accumulated as
+evidence). This version finishes that migration: a small classifier agent
+emits a *typed* decision (RouteDecision / PlanTurnDecision via output_schema,
+the same pattern ValidationResult already uses), and plain code routes it.
+
+What stays AI: classification, generation, validation, the advisor's
+judgment, and the user-facing summary. What becomes code: which recipe runs,
+the plan-mode override, format normalization, and pending-proposal
+bookkeeping -- none of which a model can now get wrong.
 """
 
-from google.adk.agents import Agent
+import re
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from typing import Any
+
+from google.adk.agents import Agent, BaseAgent
+from google.adk.agents.context import Context
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.readonly_context import ReadonlyContext
+from google.adk.events import Event, EventActions
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.tools.agent_tool import AgentTool
-from google.adk.tools.tool_context import ToolContext
-from google.genai.types import GenerateContentConfig
+from google.genai.types import Content, GenerateContentConfig, Part
 
 from diagram_agent import state_keys
 from diagram_agent.advisor import build_advisor
 from diagram_agent.diagram_pipeline import build_diagram_generation_loop
 from diagram_agent.grounded_generation import build_grounded_diagram_pipeline
 from diagram_agent.knowledge_connector import build_knowledge_connector_tool
+from diagram_agent.schemas import PlanTurnDecision, RouteDecision
 
-ORCHESTRATOR_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+CLASSIFIER_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
+RESPONDER_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
 
 _VALID_FORMATS = {"mermaid", "drawio"}
 _FORMAT_ALIASES = {"draw.io": "drawio", "xml": "drawio"}
 
 
-def set_diagram_format(format: str, tool_context: ToolContext) -> str:
-    """Sets the target diagram output format before generating or editing a diagram.
-
-    Args:
-        format: Either "mermaid" or "drawio". Default to "drawio" if the
-            user did not specify one.
-    """
-    normalized = _FORMAT_ALIASES.get(format.strip().lower(), format.strip().lower())
-    if normalized not in _VALID_FORMATS:
-        normalized = "drawio"
-    tool_context.state[state_keys.CURRENT_FORMAT] = normalized
-    return f"Format set to {normalized}."
+def normalize_format(raw: str | None) -> str:
+    """Maps whatever the classifier emitted to a supported format, defaulting to drawio."""
+    if not raw:
+        return "drawio"
+    normalized = _FORMAT_ALIASES.get(raw.strip().lower(), raw.strip().lower())
+    return normalized if normalized in _VALID_FORMATS else "drawio"
 
 
-def enter_plan_mode(tool_context: ToolContext) -> str:
-    """Call this before invoking the advisor, to mark that a discussion has started."""
-    tool_context.state[state_keys.MODE] = "plan"
-    return "Plan mode entered."
+def _as_dict(value: Any) -> dict:
+    """State may hold a validated dict or a pydantic model depending on ADK internals."""
+    if value is None:
+        return {}
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    return dict(value)
 
 
-def clear_plan_mode(tool_context: ToolContext) -> str:
-    """Call this ONLY when the user explicitly declines the pending proposal, to close out plan mode without applying anything."""
-    tool_context.state[state_keys.MODE] = "idle"
-    tool_context.state[state_keys.PENDING_CHANGE] = None
-    return "Plan mode cleared."
+def _content_text(content) -> str:
+    if content is None or not getattr(content, "parts", None):
+        return ""
+    return "".join(p.text or "" for p in content.parts if getattr(p, "text", None))
 
 
-_BLOCKED_WHILE_PENDING = {"generate_or_edit_diagram_inline", "generate_diagram_grounded"}
-
-
-def _enforce_plan_mode_gate(tool, args, tool_context):
-    """before_tool_callback: hard-enforces "plan mode overrides everything".
-
-    Recipe 5 in ORCHESTRATOR_INSTRUCTION already says diagram tools must not
-    be called directly while a proposal is pending -- only
-    apply_pending_change, advisor, or clear_plan_mode may run -- but that is
-    a prose rule the local model has been observed to ignore under
-    multi-turn pressure: on approval it once paraphrased the pending
-    proposal into generate_or_edit_diagram_inline's `request` arg instead of
-    calling apply_pending_change, silently dropping every concrete detail
-    of the proposal and leaving current_diagram unchanged. This callback
-    makes the rule a code-enforced guarantee instead of a request.
-
-    Returning a non-None value here short-circuits the real tool call and
-    is fed back to the model as the tool's result, same as AgentTool's own
-    return shape, so the model can react and pick a different tool next.
-    """
-    if tool.name not in _BLOCKED_WHILE_PENDING:
-        return None
-    if tool_context.state.get(state_keys.MODE) != "plan":
-        return None
-    return (
-        "Blocked: state.mode is 'plan' -- a proposal from advisor is still "
-        "pending, so diagram tools cannot be called directly. Call "
-        "apply_pending_change (no arguments) if the user approved it, call "
-        "advisor again if they want it refined, or call clear_plan_mode if "
-        "they declined it."
+def _model_event(author: str, text: str, actions: EventActions | None = None) -> Event:
+    return Event(
+        author=author,
+        content=Content(role="model", parts=[Part(text=text)]),
+        actions=actions or EventActions(),
     )
 
 
-ORCHESTRATOR_INSTRUCTION = """
-You are the Orchestrator for an agentic diagramming system. Classify each
-user message into exactly one of these recipes and dispatch accordingly --
-never improvise a different sequence of steps than the ones below.
+_DIAGRAM_LINE_MARKERS = (
+    # Mermaid
+    "sequencediagram",
+    "participant ",
+    "actor ",
+    "box ",
+    "note over",
+    "note right",
+    "note left",
+    "loop ",
+    "alt ",
+    "opt ",
+    # Draw.io XML
+    "<mx",
+    "</mx",
+    "<root",
+    "</root",
+    # Graphviz DOT (observed live: the responder rendered its own digraph)
+    "digraph",
+    "graph ",
+    "subgraph",
+    "node[",
+    "node [",
+    "edge[",
+    "edge [",
+    "style=",
+    "style =",
+)
 
-PLAN MODE OVERRIDES EVERYTHING ELSE: if state.mode is "plan", a plan-mode
-discussion is already active. EVERY user message, no matter what it looks
-like -- including ones that read like a factual/technical question -- MUST
-go through recipe 5 below, never recipe 1-4. Do not answer plan-mode
-follow-ups yourself and do not call the knowledge connector directly while
-in plan mode; only advisor is allowed to gather more information and refine
-the proposal. Only recipe 5's approval branch is allowed to exit plan mode.
+# A line of source in any of the languages models have leaked so far:
+# DOT node/attr statements end in ; { or }, arrows connect node ids.
+_CODE_LINE_RE = re.compile(r"(->)|([;{}]\s*$)|(^\s*[\w-]+\s*\[.*\]\s*;?\s*$)")
 
-1. Factual question about a system/project, asked OUTSIDE of plan mode ->
-   call the knowledge connector tool directly and answer from its response.
-   Phrase your question to it as a fully self-contained sentence, resolving
-   any "it" / "that service" against the conversation so far, since the
-   knowledge agent does not see this conversation, only the single question
-   you send it.
 
-2. Diagram request that names an external project/system by reference, with
-   no inline description of its components (e.g. "generate a diagram for
-   Project 1") -> call set_diagram_format, then call generate_diagram_grounded
-   with the user's request.
+def _strip_diagram_source(text: str, diagram: str | None) -> str:
+    """Removes diagram source the responder model may have pasted despite its
+    instruction -- observed live in mermaid, and later as a self-invented
+    Graphviz digraph. Code-enforced so the guarantee doesn't depend on the
+    model, and generic so a new leak language doesn't defeat it.
+    """
+    if diagram and diagram.strip():
+        text = text.replace(diagram.strip(), "")
+    # Drop fenced code blocks; slicing [::2] keeps only outside-fence chunks,
+    # which also swallows an unterminated trailing fence.
+    text = "\n".join(text.split("```")[::2])
+    kept = []
+    for line in text.splitlines():
+        s = line.strip().lower()
+        if s and (
+            s == "end"
+            or s.startswith(_DIAGRAM_LINE_MARKERS)
+            or _CODE_LINE_RE.search(s)
+        ):
+            continue
+        kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
-3. Diagram request that describes components inline, or an edit to a diagram
-   already produced in this conversation -> call set_diagram_format, then
-   call generate_or_edit_diagram_inline with the user's request.
 
-4. The user wants to discuss, evaluate, or get modernization ideas for the
-   current architecture (not a direct edit request), and state.mode is NOT
-   already "plan" -> call enter_plan_mode, then call advisor with the user's
-   message. Relay the advisor's proposal to the user verbatim -- do not
-   summarize away the trade-offs it names. Do NOT call any diagram tool in
-   this recipe; advisor cannot change the diagram and neither should you on
-   its behalf.
+# --------------------------------------------------------------------------
+# Classifiers: the AI half of routing. Typed output, few-shot per recipe --
+# the old prose-recipe instruction had zero examples for the fuzziest
+# decision in the system.
+# --------------------------------------------------------------------------
 
-5. state.mode is "plan" (a pending_change from advisor exists) and the user
-   is responding to it:
-   - If their message reads as clear approval ("yes", "do it", "apply
-     that") -> call apply_pending_change and nothing else. It applies
-     advisor's proposal exactly as written and exits plan mode as a single
-     step. Never call generate_or_edit_diagram_inline or clear_plan_mode
-     yourself for an approval, and never retype or paraphrase the proposal
-     into a tool call from memory -- apply_pending_change already reads it
-     from state verbatim, which is more reliable than you recalling it.
-     Never tell the user the diagram was updated, changed, or that
-     suggestions were applied unless apply_pending_change was actually
-     called in this same turn -- if you have not called it, the diagram has
-     not changed, no matter what the user's message assumes.
-   - If their message explicitly declines the proposal ("no", "never mind")
-     -> call clear_plan_mode and nothing else.
-   - Otherwise (pushback, a follow-up question, new information -- anything
-     that is not clear approval or decline) -> call advisor again with their
-     message so it can refine pending_change. Do not call
-     apply_pending_change or clear_plan_mode, and do not answer the
-     follow-up yourself.
 
-Default diagram format is Draw.io unless the user says mermaid / sequence diagram.
+def _route_instruction(ctx: ReadonlyContext) -> str:
+    has_diagram = bool(ctx.state.get(state_keys.CURRENT_DIAGRAM))
+    diagram_note = (
+        "A diagram HAS already been produced in this conversation, so a "
+        "change to 'the diagram' is an edit (diagram_inline)."
+        if has_diagram
+        else "No diagram exists yet in this conversation."
+    )
+    return f"""
+You are the router of an agentic diagramming system. Classify ONLY the latest
+user message (using the conversation so far for context) into exactly one
+recipe, and reply with a single JSON object -- no prose, no code fences.
 
-After a diagram tool returns, briefly summarize what changed in plain
-language -- do not repeat the raw diagram source back to the user unless
-they specifically ask to see it.
+Recipes:
+- "knowledge_question": a factual question about a system/project, to be
+  answered from the company knowledge base. Not a request for a diagram.
+- "diagram_from_knowledge": a diagram request that names an external
+  project/system by reference WITHOUT describing its components inline --
+  its architecture must be looked up first.
+- "diagram_inline": a diagram request that describes the components inline,
+  OR any edit to the diagram already produced in this conversation.
+- "architecture_discussion": the user wants to discuss, evaluate, or get
+  improvement/modernization ideas -- an invitation to advise, not a direct
+  edit instruction.
+
+Fields:
+- "request": the user's ask restated as ONE fully self-contained instruction
+  or question. Resolve every pronoun ("it", "that service") against the
+  conversation, because the recipe handler will not see this conversation --
+  only the request you write.
+- "format": "mermaid" if the user asked for mermaid or a sequence diagram,
+  "drawio" if they asked for draw.io / XML, null if they did not say.
+
+{diagram_note}
+
+Examples:
+
+User: What does payments-api talk to?
+{{"recipe": "knowledge_question", "request": "What does payments-api talk to?", "format": null}}
+
+User (after discussing order-service): what database does it use?
+{{"recipe": "knowledge_question", "request": "What database does order-service use?", "format": null}}
+
+User: Generate a diagram for Project 1
+{{"recipe": "diagram_from_knowledge", "request": "Generate a diagram of Project 1's architecture.", "format": null}}
+
+User: Draw a sequence diagram: the web app calls the api, the api reads the db
+{{"recipe": "diagram_inline", "request": "Draw a diagram where the web app calls the api and the api reads the db.", "format": "mermaid"}}
+
+User (a diagram already exists): Replace RabbitMQ with Amazon SQS
+{{"recipe": "diagram_inline", "request": "In the current diagram, replace the RabbitMQ queue with Amazon SQS.", "format": null}}
+
+User: How could we modernize this architecture with AWS managed services?
+{{"recipe": "architecture_discussion", "request": "Discuss how this architecture could be modernized with AWS managed services.", "format": null}}
 """.strip()
 
 
-def build_orchestrator(extra_tools: list | None = None) -> Agent:
+def build_route_classifier() -> Agent:
+    return Agent(
+        name="route_classifier",
+        model=CLASSIFIER_MODEL,
+        description="Classifies each user turn into one recipe, as typed JSON.",
+        instruction=_route_instruction,
+        generate_content_config=GenerateContentConfig(temperature=0),
+        output_schema=RouteDecision,
+        output_key=state_keys.ROUTE_DECISION,
+    )
+
+
+def _plan_instruction(ctx: ReadonlyContext) -> str:
+    pending = ctx.state.get(state_keys.PENDING_CHANGE)
+    pending_block = (
+        f"The pending proposal awaiting their answer:\n{pending}"
+        if pending
+        else "No concrete proposal is pending yet -- the discussion is still open."
+    )
+    return f"""
+A plan-mode discussion is active: an advisor proposed an architecture change
+and the user is responding. Classify ONLY the latest user message, and reply
+with a single JSON object -- no prose, no code fences.
+
+{pending_block}
+
+Actions:
+- "approve": the message clearly consents to applying the pending proposal
+  ("yes", "do it", "apply that", "go ahead"), or asks to retry applying it
+  after a failed attempt ("try again", "retry").
+- "decline": the message explicitly declines or drops it ("no", "never mind",
+  "leave it as is").
+- "refine": ANYTHING else -- pushback, a follow-up question, new information,
+  a partial yes with changes. When in doubt, choose refine.
+
+Fields:
+- "request": for refine, the user's message restated as one self-contained
+  message (resolve pronouns). It must be a RESTATEMENT of what the user
+  said -- never your own idea, solution, or anything the user did not say.
+  Empty string for approve/decline.
+
+Examples:
+
+User: yes, do it
+{{"action": "approve", "request": ""}}
+
+User: apply that please
+{{"action": "approve", "request": ""}}
+
+User (after the previous apply attempt failed): try again
+{{"action": "approve", "request": ""}}
+
+User: no, never mind
+{{"action": "decline", "request": ""}}
+
+User: what would that cost though?
+{{"action": "refine", "request": "What would the proposed change cost?"}}
+
+User: ok but use SQS instead of Pub/Sub
+{{"action": "refine", "request": "Update the proposal to use Amazon SQS instead of Google Pub/Sub."}}
+""".strip()
+
+
+def build_plan_classifier() -> Agent:
+    return Agent(
+        name="plan_classifier",
+        model=CLASSIFIER_MODEL,
+        description="Classifies the user's answer to a pending plan-mode proposal, as typed JSON.",
+        instruction=_plan_instruction,
+        generate_content_config=GenerateContentConfig(temperature=0),
+        output_schema=PlanTurnDecision,
+        output_key=state_keys.PLAN_DECISION,
+    )
+
+
+# --------------------------------------------------------------------------
+# Responder: AI-written summary after a successful diagram change, so the
+# user never sees raw diagram source unless they ask for it.
+# --------------------------------------------------------------------------
+
+
+def _responder_instruction(ctx: ReadonlyContext) -> str:
+    request = ctx.state.get(state_keys.ROUTED_REQUEST) or "the user's request"
+    fmt = ctx.state.get(state_keys.CURRENT_FORMAT, "drawio")
+    diagram = ctx.state.get(state_keys.CURRENT_DIAGRAM) or ""
+    return (
+        "A diagram change was just applied successfully.\n\n"
+        f"The request that was applied: {request}\n\n"
+        f"The resulting {fmt} diagram source:\n{diagram}\n\n"
+        "In one or two sentences, tell the user what the diagram now shows "
+        "or what changed. Plain language only -- no diagram source code, no "
+        "code fences, no JSON."
+    )
+
+
+def build_responder() -> Agent:
+    return Agent(
+        name="respond",
+        model=RESPONDER_MODEL,
+        description="Summarizes a successful diagram change for the user in plain language.",
+        instruction=_responder_instruction,
+        generate_content_config=GenerateContentConfig(temperature=0),
+    )
+
+
+# --------------------------------------------------------------------------
+# The Router: the code half. Recipes and the plan-mode override are `if`
+# statements now, not prose rules a model can ignore.
+# --------------------------------------------------------------------------
+
+
+class RecipeRouter(BaseAgent):
+    """Runs the right classifier, then dispatches its typed decision in code.
+
+    Pipelines are invoked through AgentTool from code (the pattern the old
+    apply_pending_change already used), so their internal Generate/Validate
+    chatter never surfaces to the user -- only state deltas and the final
+    result do. The classifiers, advisor, and responder run inline as
+    sub-agents so they see the full conversation history.
+    """
+
+    route_classifier: Any = None
+    plan_classifier: Any = None
+    advisor: Any = None
+    responder: Any = None
+    knowledge_tool: Any = None
+    inline_tool: Any = None
+    grounded_tool: Any = None
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+        # The plan-mode override is code now: while a discussion is active,
+        # no other recipe is reachable, structurally.
+        if ctx.session.state.get(state_keys.MODE) == "plan":
+            async with aclosing(self.plan_classifier.run_async(ctx)) as agen:
+                async for event in agen:
+                    yield event
+            decision = _as_dict(ctx.session.state.get(state_keys.PLAN_DECISION))
+            async with aclosing(self._dispatch_plan(ctx, decision)) as agen:
+                async for event in agen:
+                    yield event
+        else:
+            async with aclosing(self.route_classifier.run_async(ctx)) as agen:
+                async for event in agen:
+                    yield event
+            decision = _as_dict(ctx.session.state.get(state_keys.ROUTE_DECISION))
+            async with aclosing(self._dispatch_main(ctx, decision)) as agen:
+                async for event in agen:
+                    yield event
+
+    # -- dispatch ----------------------------------------------------------
+
+    async def _dispatch_main(
+        self, ctx: InvocationContext, decision: dict
+    ) -> AsyncGenerator[Event, None]:
+        recipe = decision.get("recipe") or "diagram_inline"
+        request = (decision.get("request") or "").strip() or _content_text(
+            ctx.user_content
+        )
+
+        if recipe == "knowledge_question":
+            actions = EventActions()
+            tc = Context(ctx, event_actions=actions)
+            answer = await self.knowledge_tool.run_async(
+                args={"request": request}, tool_context=tc
+            )
+            yield _model_event(self.name, str(answer), actions)
+            return
+
+        if recipe == "architecture_discussion":
+            actions = EventActions()
+            Context(ctx, event_actions=actions).state[state_keys.MODE] = "plan"
+            yield Event(author=self.name, actions=actions)
+            async with aclosing(self._run_advisor(ctx)) as agen:
+                async for event in agen:
+                    yield event
+            return
+
+        # Diagram recipes. Format normalization is code, not a tool call the
+        # model has to remember.
+        fmt = normalize_format(
+            decision.get("format") or ctx.session.state.get(state_keys.CURRENT_FORMAT)
+        )
+        actions = EventActions()
+        Context(ctx, event_actions=actions).state[state_keys.CURRENT_FORMAT] = fmt
+        yield Event(author=self.name, actions=actions)
+
+        tool = (
+            self.grounded_tool if recipe == "diagram_from_knowledge" else self.inline_tool
+        )
+        result_text, valid, pipeline_actions = await self._run_pipeline(
+            ctx, tool, request
+        )
+        if valid:
+            yield Event(author=self.name, actions=pipeline_actions)
+            async with aclosing(self._run_responder(ctx)) as agen:
+                async for event in agen:
+                    yield event
+        else:
+            # The pipeline's after-callback already composed an honest
+            # failure message (last-known-good diagram untouched).
+            yield _model_event(self.name, result_text, pipeline_actions)
+
+    async def _dispatch_plan(
+        self, ctx: InvocationContext, decision: dict
+    ) -> AsyncGenerator[Event, None]:
+        action = decision.get("action") or "refine"
+        pending = ctx.session.state.get(state_keys.PENDING_CHANGE)
+
+        if action == "approve" and pending:
+            result_text, valid, pipeline_actions = await self._run_pipeline(
+                ctx, self.inline_tool, pending
+            )
+            if valid:
+                tc = Context(ctx, event_actions=pipeline_actions)
+                tc.state[state_keys.MODE] = "idle"
+                tc.state[state_keys.PENDING_CHANGE] = None
+                yield Event(author=self.name, actions=pipeline_actions)
+                async with aclosing(self._run_responder(ctx)) as agen:
+                    async for event in agen:
+                        yield event
+            else:
+                # A failed apply must NOT destroy the approved proposal:
+                # keep it pending so the user can retry, refine, or decline.
+                yield _model_event(
+                    self.name,
+                    result_text
+                    + ' The proposal is still pending -- say "apply" to retry, '
+                    "refine it, or decline it.",
+                    pipeline_actions,
+                )
+            return
+
+        if action == "decline":
+            actions = EventActions()
+            tc = Context(ctx, event_actions=actions)
+            tc.state[state_keys.MODE] = "idle"
+            tc.state[state_keys.PENDING_CHANGE] = None
+            yield _model_event(
+                self.name,
+                "Okay -- discarded. The proposal was not applied and the "
+                "diagram is unchanged.",
+                actions,
+            )
+            return
+
+        # refine -- or an "approve" with nothing pending, which can only be
+        # answered by the advisor anyway.
+        async with aclosing(self._run_advisor(ctx)) as agen:
+            async for event in agen:
+                yield event
+
+    # -- seams -------------------------------------------------------------
+
+    async def _run_pipeline(
+        self, ctx: InvocationContext, tool: AgentTool, request: str
+    ) -> tuple[str, bool, EventActions]:
+        """Runs a diagram pipeline AgentTool from code; returns (text, valid, actions)."""
+        actions = EventActions()
+        tc = Context(ctx, event_actions=actions)
+        tc.state[state_keys.ROUTED_REQUEST] = request
+        result = await tool.run_async(args={"request": request}, tool_context=tc)
+        valid = bool(
+            (tc.state.get(state_keys.VALIDATION_RESULT) or {}).get("valid")
+        )
+        return str(result), valid, actions
+
+    async def _run_responder(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+        """Runs the responder, but yields only a sanitized version of its text.
+
+        The responder's raw events are not surfaced: its output is collected,
+        any diagram source it pasted is stripped in code, and one clean event
+        is emitted. If nothing survives sanitization, fall back to an honest
+        code-composed confirmation.
+        """
+        texts: list[str] = []
+        async with aclosing(self.responder.run_async(ctx)) as agen:
+            async for event in agen:
+                if getattr(event, "partial", False):
+                    continue
+                if event.content and event.content.parts:
+                    texts.append(
+                        "".join(
+                            p.text or ""
+                            for p in event.content.parts
+                            if getattr(p, "text", None)
+                        )
+                    )
+        raw = "\n".join(t for t in texts if t)
+        diagram = ctx.session.state.get(state_keys.CURRENT_DIAGRAM)
+        cleaned = _strip_diagram_source(raw, diagram)
+        if not cleaned:
+            request = (
+                ctx.session.state.get(state_keys.ROUTED_REQUEST)
+                or "the requested change"
+            )
+            cleaned = f"Done -- the diagram was updated with: {request}"
+        yield _model_event(self.name, cleaned)
+
+    async def _run_advisor(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+        """Runs the advisor inline, then commits its proposal (if any) in code.
+
+        Only a non-null `proposal` touches pending_change -- a clarifying
+        question or an explanation leaves the pending state exactly as it was.
+        """
+        async with aclosing(self.advisor.run_async(ctx)) as agen:
+            async for event in agen:
+                yield event
+
+        outcome = _as_dict(ctx.session.state.get(state_keys.ADVISOR_OUTCOME))
+        reply = (outcome.get("reply") or "").strip()
+        proposal = outcome.get("proposal")
+
+        actions = EventActions()
+        tc = Context(ctx, event_actions=actions)
+        if proposal:
+            tc.state[state_keys.PENDING_CHANGE] = proposal
+        if not reply:
+            reply = (
+                f"Proposed change: {proposal} -- confirm if you want it applied."
+                if proposal
+                else "I don't have a concrete proposal yet -- tell me more "
+                "about what you'd like to improve."
+            )
+        yield _model_event(self.name, reply, actions)
+
+
+def build_orchestrator() -> RecipeRouter:
     inline_pipeline = build_diagram_generation_loop()
     inline_pipeline.name = "generate_or_edit_diagram_inline"
     inline_pipeline.description = (
@@ -158,24 +534,6 @@ def build_orchestrator(extra_tools: list | None = None) -> Agent:
         "diagram already produced in this conversation. current_diagram in "
         "state must already reflect the diagram being edited, if any."
     )
-    inline_pipeline_tool = AgentTool(agent=inline_pipeline)
-
-    async def apply_pending_change(tool_context: ToolContext) -> str:
-        """Applies the advisor's pending proposal to the diagram and exits plan mode, in one step.
-
-        Call this ONLY once the user has clearly approved a pending advisor
-        proposal. It reads the proposal from state itself -- do not pass any
-        arguments and do not retype the proposal yourself.
-        """
-        pending = tool_context.state.get(state_keys.PENDING_CHANGE)
-        if not pending:
-            return "Nothing is pending -- there is no advisor proposal to apply."
-        result = await inline_pipeline_tool.run_async(
-            args={"request": pending}, tool_context=tool_context
-        )
-        tool_context.state[state_keys.MODE] = "idle"
-        tool_context.state[state_keys.PENDING_CHANGE] = None
-        return result
 
     grounded_pipeline = build_grounded_diagram_pipeline()
     grounded_pipeline.name = "generate_diagram_grounded"
@@ -184,25 +542,23 @@ def build_orchestrator(extra_tools: list | None = None) -> Agent:
         "its architecture from the knowledge agent first, then diagrams it."
     )
 
+    route_classifier = build_route_classifier()
+    plan_classifier = build_plan_classifier()
     advisor = build_advisor()
-    advisor.mode = "single_turn"  # exposed as a tool, not a chat transfer target
+    responder = build_responder()
 
-    return Agent(
+    return RecipeRouter(
         name="orchestrator",
-        model=ORCHESTRATOR_MODEL,
-        description="Top-level entrypoint: classifies requests and dispatches to the right recipe.",
-        instruction=ORCHESTRATOR_INSTRUCTION,
-        sub_agents=[advisor],
-        tools=[
-            build_knowledge_connector_tool(),
-            set_diagram_format,
-            enter_plan_mode,
-            clear_plan_mode,
-            apply_pending_change,
-            inline_pipeline_tool,
-            AgentTool(agent=grounded_pipeline),
-            *(extra_tools or []),
-        ],
-        generate_content_config=GenerateContentConfig(temperature=0),
-        before_tool_callback=_enforce_plan_mode_gate,
+        description=(
+            "Top-level entrypoint: classifies each turn with a typed AI "
+            "decision, then dispatches to the right recipe in code."
+        ),
+        sub_agents=[route_classifier, plan_classifier, advisor, responder],
+        route_classifier=route_classifier,
+        plan_classifier=plan_classifier,
+        advisor=advisor,
+        responder=responder,
+        knowledge_tool=build_knowledge_connector_tool(),
+        inline_tool=AgentTool(agent=inline_pipeline),
+        grounded_tool=AgentTool(agent=grounded_pipeline),
     )

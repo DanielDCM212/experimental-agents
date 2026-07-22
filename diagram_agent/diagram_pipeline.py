@@ -9,6 +9,7 @@ from google.genai.types import Content, Part
 
 from diagram_agent import state_keys
 from diagram_agent.cache import compute_cache_key
+from diagram_agent.extract import extract_diagram_source
 from diagram_agent.generate import build_generate_agent
 from diagram_agent.validate import LoopExitGate, build_validator_agent
 from diagram_agent.workflow_agents import RepairLoop
@@ -18,12 +19,21 @@ MAX_REPAIR_ITERATIONS = 3
 
 def _before_agent_check_cache(callback_context):
     ctx = callback_context
-    ctx.state[state_keys.REPAIR_ATTEMPTS] = 0  # fresh count for this invocation
+    # Fresh invocation: clear every loop-local leftover from the previous run.
+    # Without clearing VALIDATION_RESULT/GENERATED_CANDIDATE, a run that
+    # exhausted repair leaves its failed judgment in state, and the *next*
+    # request's first Generate call would see "your previous attempt failed
+    # validation" with the old candidate pasted in. Same for the drill-down
+    # budget: it is per-generation, not per-session.
+    ctx.state[state_keys.REPAIR_ATTEMPTS] = 0
+    ctx.state[state_keys.VALIDATION_RESULT] = None
+    ctx.state[state_keys.GENERATED_CANDIDATE] = None
+    ctx.state[state_keys.DRILLDOWN_COUNT] = 0
 
     current = ctx.state.get(state_keys.CURRENT_DIAGRAM)
     grounding = ctx.state.get(state_keys.GROUNDING_CONTEXT)
     key = compute_cache_key(ctx.user_content, current, grounding)
-    ctx.state["_cache_key"] = key  # stashed for the after-callback to reuse
+    ctx.state[state_keys.CACHE_KEY] = key  # stashed for the after-callback to reuse
 
     cache = ctx.state.get(state_keys.DIAGRAM_CACHE, {})
     cached = cache.get(key)
@@ -56,10 +66,16 @@ def _after_agent_commit_and_cache(callback_context):
         )
         return Content(role="model", parts=[Part(text=message)])
 
-    candidate = ctx.state.get(state_keys.GENERATED_CANDIDATE, "")
+    # Belt-and-braces: Generate's after_model_callback already extracts pure
+    # diagram source, but never commit narration to current_diagram/the cache
+    # even if a candidate arrived by another path. Idempotent on clean input.
+    candidate = extract_diagram_source(
+        ctx.state.get(state_keys.GENERATED_CANDIDATE, ""),
+        ctx.state.get(state_keys.CURRENT_FORMAT, "drawio"),
+    )
     ctx.state[state_keys.CURRENT_DIAGRAM] = candidate
 
-    key = ctx.state.get("_cache_key")
+    key = ctx.state.get(state_keys.CACHE_KEY)
     if key:
         cache = dict(ctx.state.get(state_keys.DIAGRAM_CACHE, {}))
         cache[key] = candidate
@@ -67,9 +83,9 @@ def _after_agent_commit_and_cache(callback_context):
 
     # A successful edit while a plan-mode proposal was pending means that
     # proposal has now been applied -- resolve plan mode here as a
-    # code-enforced guarantee, rather than relying on the Orchestrator to
-    # remember a separate clear_plan_mode call afterward (observed in
-    # practice to sometimes get dropped by the local model).
+    # code-enforced guarantee. The Router's approve path also clears it;
+    # this is deliberate defense in depth, and both clear ONLY on success
+    # so a failed apply leaves the proposal pending for a retry.
     if ctx.state.get(state_keys.MODE) == "plan":
         ctx.state[state_keys.MODE] = "idle"
         ctx.state[state_keys.PENDING_CHANGE] = None

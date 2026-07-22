@@ -9,9 +9,10 @@ stated errors plus the failed candidate are fed back in on retry).
 from google.adk.agents import Agent
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models.lite_llm import LiteLlm
-from google.genai.types import GenerateContentConfig
+from google.genai.types import Content, GenerateContentConfig, Part
 
 from diagram_agent import state_keys
+from diagram_agent.extract import extract_diagram_source
 
 GENERATE_MODEL = LiteLlm(model="ollama_chat/llama3.1:8b")
 
@@ -38,15 +39,20 @@ sequenceDiagram
         Queue->>Queue: retry email send
     end
 
-Example -- grouping participants into a labeled cluster:
+Example -- grouping participants into labeled clusters (note: ALL declarations,
+boxed or not, come BEFORE the first message line):
 sequenceDiagram
-    participant Mobile as mobile-app
-    box AWS
-        participant Api as api-gateway
-        participant Auth as cognito-user-pool
+    participant Web as checkout-web
+    box internal-network
+        participant Order as order-service
+        participant Bill as billing-service
     end
-    Mobile->>Api: request
-    Api->>Auth: validate
+    box data-layer
+        participant Db as orders-db
+    end
+    Web->>Order: place order
+    Order->>Bill: charge customer
+    Order->>Db: save order
 
 Rules:
 - Start with `sequenceDiagram` on its own line.
@@ -54,9 +60,23 @@ Rules:
 - Use `->>` for a call, `-->>` for a return/response.
 - To visually cluster a set of participants under a shared label (e.g. a
   cloud provider, a network boundary), wrap their `participant` lines in
-  `box <label>` ... `end`. Every participant referenced anywhere in the
-  diagram must still be declared exactly once, whether inside a box or not.
-  Boxes cannot be nested.
+  `box <label>` ... `end`. Boxes cannot be nested.
+- Box structure is strict:
+  * A box contains ONLY `participant`/`actor` lines -- never message arrows,
+    never anything else.
+  * Every participant is declared EXACTLY ONCE in the whole diagram: either
+    inside exactly one box, or outside all boxes. Declaring the same
+    participant twice -- or in two different boxes -- is an error. To move a
+    participant into a box, MOVE its one declaration line there; never add a
+    second declaration.
+  * All declarations, boxed groups included, appear together at the top,
+    BEFORE the first message line. Never append a box after messages.
+  * Every `box` is closed by exactly one matching `end`.
+- The examples above illustrate SYNTAX only. Never copy their participant
+  names, labels, or group labels into your output. Only create a box when
+  the request (or the background knowledge you were given) explicitly
+  mentions a grouping -- a cloud provider, a network boundary, a team. If
+  no grouping is mentioned, declare all participants without any box.
 - Output ONLY the diagram code. No markdown code fences, no commentary before or after.
 """.strip()
 
@@ -81,10 +101,10 @@ Example -- two nodes and one edge:
 </mxGraphModel>
 
 Example -- grouping nodes into a labeled cluster (container):
-    <mxCell id="aws-cluster" value="AWS" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;verticalAlign=top;" vertex="1" parent="1">
+    <mxCell id="backend-cluster" value="internal-network" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f5f5f5;verticalAlign=top;" vertex="1" parent="1">
       <mxGeometry x="40" y="200" width="440" height="220" as="geometry" />
     </mxCell>
-    <mxCell id="api-gateway" value="api-gateway" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;" vertex="1" parent="aws-cluster">
+    <mxCell id="order-service" value="order-service" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;" vertex="1" parent="backend-cluster">
       <mxGeometry x="20" y="40" width="160" height="60" as="geometry" />
     </mxCell>
 
@@ -106,6 +126,11 @@ Rules:
   container's own top-left corner, not the page. Edges still reference node
   ids directly and never target a container id, regardless of which
   container either endpoint sits in.
+- The examples above illustrate SYNTAX only. Never copy their node names,
+  labels, or container labels into your output. Only create a container when
+  the request (or the background knowledge you were given) explicitly
+  mentions a grouping -- a cloud provider, a network boundary, a team. If no
+  grouping is mentioned, keep every node parented to "1" with no container.
 - Output ONLY the XML. No markdown code fences, no commentary before or after.
 """.strip()
 
@@ -144,7 +169,11 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
             "group\").\n"
             "List them to yourself, then apply every one you found -- a "
             "request with four asks needs four changes reflected in the "
-            "output, not just the first or the easiest.\n\n"
+            "output, not just the first or the easiest. This breakdown is "
+            "private reasoning: NEVER write the list, ADD:/REMOVE:/RENAME: "
+            "labels, notes, or any other commentary into your output -- the "
+            "output stays pure diagram syntax from the first line to the "
+            "last.\n\n"
             "Rules for specific kinds of changes:\n"
             "- RENAME/SWAP: use the EXACT product name stated in the "
             "request, never a similar or adjacent one (e.g. if the request "
@@ -168,11 +197,51 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
         err_lines = "\n".join(f"- {e['message']}" for e in validation.get("errors", []))
         parts.append(
             "Your previous attempt failed validation. Fix ONLY the issues listed "
-            "below, keep everything else the same.\n\n"
+            "below, keep everything else the same. Output ONLY the corrected "
+            "diagram: never list, label, or describe the fixes you made -- no "
+            "'fixed errors' notes, no headers, no placeholders. Your entire "
+            "output must be diagram syntax from the first line to the last.\n\n"
             f"Previous attempt:\n{prior}\n\nErrors:\n{err_lines}"
         )
 
     return "\n\n".join(parts)
+
+
+def _clean_candidate_after_model(callback_context, llm_response):
+    """after_model_callback: code-enforced extraction of pure diagram source.
+
+    The model has been observed wrapping candidates in prose (fences,
+    'sequenceDiagram:' pseudo-headers, trailing 'fixed errors:' narration)
+    that the AI validator does not reliably reject. Rewriting the response
+    here means output_key stores an already-clean GENERATED_CANDIDATE, so the
+    validator judges -- and the pipeline commits -- code only.
+
+    Passes through untouched: partial/streaming chunks, responses carrying
+    function calls (Generate holds the knowledge connector in the grounded
+    recipe), responses with no text, and text where no plausible diagram is
+    found (extraction never invents validity -- the validator sees the raw
+    output and fails it).
+    """
+    if getattr(llm_response, "partial", False):
+        return None
+    content = getattr(llm_response, "content", None)
+    if not content or not content.parts:
+        return None
+    if any(getattr(p, "function_call", None) for p in content.parts):
+        return None
+    text = "".join(
+        p.text or ""
+        for p in content.parts
+        if getattr(p, "text", None) and not getattr(p, "thought", None)
+    )
+    if not text.strip():
+        return None
+    fmt = callback_context.state.get(state_keys.CURRENT_FORMAT, "drawio")
+    cleaned = extract_diagram_source(text, fmt)
+    if cleaned == text:
+        return None
+    llm_response.content = Content(role="model", parts=[Part(text=cleaned)])
+    return llm_response
 
 
 def build_generate_agent(name: str = "generate", tools: list | None = None) -> Agent:
@@ -184,5 +253,6 @@ def build_generate_agent(name: str = "generate", tools: list | None = None) -> A
         instruction=_build_instruction,
         tools=tools or [],
         generate_content_config=GenerateContentConfig(temperature=0),
+        after_model_callback=_clean_candidate_after_model,
         output_key=state_keys.GENERATED_CANDIDATE,
     )

@@ -30,14 +30,17 @@ def _limit_drilldown_calls(tool, args, tool_context):
     """
     if tool.name != "remote_knowledge_agent":
         return None
-    count = tool_context.state.get("_drilldown_count", 0)
+    # The counter is reset to 0 for every pipeline invocation by
+    # _before_agent_check_cache (diagram_pipeline.py), so this budget is
+    # per-generation, not per-session.
+    count = tool_context.state.get(state_keys.DRILLDOWN_COUNT, 0)
     if count >= MAX_GROUNDING_DRILLDOWNS:
         return (
             "Drill-down budget exhausted for this generation. Proceed with "
             "what you already know; mark any remaining unknowns as such in "
             "the diagram rather than asking again."
         )
-    tool_context.state["_drilldown_count"] = count + 1
+    tool_context.state[state_keys.DRILLDOWN_COUNT] = count + 1
     return None
 
 

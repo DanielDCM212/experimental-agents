@@ -59,6 +59,54 @@ sequenceDiagram
     box AWS
         participant Api as api-gateway
     Api->>Api: noop
+
+INVALID -- the same participant is declared twice; a participant may be
+declared exactly once, in at most one box:
+sequenceDiagram
+    participant Api as api-gateway
+    box service-mesh
+        participant Api as api-gateway
+    end
+    Api->>Api: noop
+
+INVALID -- a `box` appears after the message lines, re-declaring existing
+participants; all declarations (boxed or not) must come before the first
+message:
+sequenceDiagram
+    participant Web as checkout-web
+    participant Pay as payments-api
+    Web->>Pay: POST /charge
+    box internal-network
+        participant Web as checkout-web
+        participant Pay as payments-api
+    end
+
+INVALID -- a valid diagram body followed by prose commentary; the output must
+contain ONLY diagram syntax, nothing before or after:
+sequenceDiagram
+    actor User
+    participant Web as checkout-web
+    User->>Web: submit payment
+
+ADD: participant Web as checkout-web
+Note that I also removed the unused service, let me know if you want it back!
+
+INVALID -- a message line is not participant declaration syntax; `as` aliases
+belong only on `participant`/`actor` lines:
+sequenceDiagram
+    participant Web as checkout-web
+    Web->>Payments-Api as payments-api: POST /charge
+
+INVALID -- diagram followed by a list of the fixes that were made; the output
+must contain ONLY diagram syntax:
+sequenceDiagram
+    participant Web as checkout-web
+    participant Db as orders-db
+    Web->>Db: read order
+
+fixed errors:
+add postgres
+rename redis
 """.strip()
 
 DRAWIO_CALIBRATION = """
@@ -129,6 +177,34 @@ INVALID -- a node's parent references a container id that is never defined:
     </mxCell>
   </root>
 </mxGraphModel>
+
+INVALID -- well-formed XML followed by prose commentary; the output must
+contain ONLY the XML, nothing before or after:
+<mxGraphModel>
+  <root>
+    <mxCell id="0" />
+    <mxCell id="1" parent="0" />
+    <mxCell id="checkout-web" value="checkout-web" vertex="1" parent="1">
+      <mxGeometry x="40" y="40" width="160" height="60" as="geometry" />
+    </mxCell>
+  </root>
+</mxGraphModel>
+I also updated the label as you requested. Let me know if you'd like more changes!
+
+INVALID -- well-formed XML followed by a list of the fixes that were made; the
+output must contain ONLY the XML:
+<mxGraphModel>
+  <root>
+    <mxCell id="0" />
+    <mxCell id="1" parent="0" />
+    <mxCell id="orders-db" value="orders-db" vertex="1" parent="1">
+      <mxGeometry x="40" y="40" width="160" height="60" as="geometry" />
+    </mxCell>
+  </root>
+</mxGraphModel>
+fixed errors:
+added the missing geometry element
+renamed the database cell
 """.strip()
 
 _CALIBRATIONS = {

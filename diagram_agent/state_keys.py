@@ -12,3 +12,11 @@ PENDING_CHANGE = "pending_change"        # Advisor's proposed change, awaiting "
 GROUNDING_CONTEXT = "grounding_context"  # Ground step's broad-query answer (§5)
 
 DIAGRAM_CACHE = "diagram_cache"          # dict[input_hash] -> cached diagram text (D2)
+
+ROUTE_DECISION = "route_decision"        # route classifier's typed verdict (RouteDecision)
+PLAN_DECISION = "plan_decision"          # plan-mode classifier's typed verdict (PlanTurnDecision)
+ADVISOR_OUTCOME = "advisor_outcome"      # Advisor's structured turn (AdvisorTurn)
+ROUTED_REQUEST = "routed_request"        # self-contained request the Router last dispatched
+
+CACHE_KEY = "_cache_key"                 # invocation-local: stashed for the after-callback
+DRILLDOWN_COUNT = "_drilldown_count"     # invocation-local: Generate's live drill-down budget used
