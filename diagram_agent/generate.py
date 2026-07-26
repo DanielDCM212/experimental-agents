@@ -262,6 +262,28 @@ def _clean_candidate_after_model(callback_context, llm_response):
     return llm_response
 
 
+def _escalate_temperature_on_retry(callback_context, llm_request):
+    """before_model_callback: gives repair retries room to actually change
+    their answer.
+
+    The first attempt (repair_attempts == 0, set by
+    diagram_pipeline._before_agent_check_cache) stays at the agent's
+    temperature=0 default -- deterministic, reproducible, matches every
+    other agent in this system. But a retry sees a prompt that only differs
+    by the appended error message (generate.py:_build_instruction), and at
+    temperature 0 a small model can reproduce close to the same mistake
+    instead of exploring a fix, silently burning the repair loop's bounded
+    budget (MAX_REPAIR_ITERATIONS in diagram_pipeline.py) without progress.
+    Escalating temperature only on retries -- capped well below "creative"
+    -- gives later attempts a chance to diverge from a stuck first answer.
+    """
+    attempts = callback_context.state.get(state_keys.REPAIR_ATTEMPTS, 0)
+    if attempts <= 0:
+        return None
+    llm_request.config.temperature = min(0.2 * attempts, 0.4)
+    return None
+
+
 def build_generate_agent(name: str = "generate", tools: list | None = None) -> Agent:
     """`tools` lets Phase 5 hand this agent the Knowledge Connector for live drill-down."""
     return Agent(
@@ -271,6 +293,7 @@ def build_generate_agent(name: str = "generate", tools: list | None = None) -> A
         instruction=_build_instruction,
         tools=tools or [],
         generate_content_config=GenerateContentConfig(temperature=0),
+        before_model_callback=_escalate_temperature_on_retry,
         after_model_callback=_clean_candidate_after_model,
         output_key=state_keys.GENERATED_CANDIDATE,
     )

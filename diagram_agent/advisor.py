@@ -20,6 +20,15 @@ from diagram_agent.schemas import AdvisorTurn
 
 ADVISOR_MODEL = LiteLlm(model="ollama_chat/gemma3:12b")  # open question (doc §9): may warrant a stronger-reasoning model than Generate
 
+# Unlike every other agent in this system, the advisor's job is genuinely
+# generative -- proposing architecture trade-offs, not extracting/classifying
+# a ground truth. temperature=0 (matching everywhere else) was observed to
+# make it default to the single highest-probability "textbook" swap every
+# time (RabbitMQ -> SQS, Postgres -> Aurora, ...) regardless of context.
+# AdvisorTurn's output_schema already constrains structure independent of
+# temperature, so this only affects idea diversity, not format compliance.
+ADVISOR_TEMPERATURE = 0.4
+
 
 def _build_instruction(ctx: ReadonlyContext) -> str:
     current = ctx.state.get(state_keys.CURRENT_DIAGRAM)
@@ -95,7 +104,7 @@ def build_advisor() -> Agent:
         ),
         instruction=_build_instruction,
         tools=[build_knowledge_connector_tool()],
-        generate_content_config=GenerateContentConfig(temperature=0),
+        generate_content_config=GenerateContentConfig(temperature=ADVISOR_TEMPERATURE),
         output_schema=AdvisorTurn,
         output_key=state_keys.ADVISOR_OUTCOME,
     )
