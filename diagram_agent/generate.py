@@ -82,6 +82,10 @@ Rules:
 - If the request contains a transcription of an attached image, that
   transcription is the source of truth: reproduce EVERY component, EVERY
   edge, and EVERY group it lists -- omitting any of them is an error.
+  Reproduce ONLY the edges it lists: never add a message/arrow between two
+  participants that the transcription does not explicitly state, even if
+  it would seem like a natural or expected connection -- an invented edge
+  is exactly as wrong as a dropped one.
 - Output ONLY the diagram code. No markdown code fences, no commentary before or after.
 """.strip()
 
@@ -141,6 +145,10 @@ Rules:
 - If the request contains a transcription of an attached image, that
   transcription is the source of truth: reproduce EVERY component, EVERY
   edge, and EVERY group it lists -- omitting any of them is an error.
+  Reproduce ONLY the edges it lists: never add an <mxCell edge="1"> between
+  two nodes that the transcription does not explicitly state, even if it
+  would seem like a natural or expected connection -- an invented edge is
+  exactly as wrong as a dropped one.
 - Output ONLY the XML. No markdown code fences, no commentary before or after.
 """.strip()
 
