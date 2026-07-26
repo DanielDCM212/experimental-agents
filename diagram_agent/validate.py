@@ -7,6 +7,7 @@ LoopAgent's retry bound and the last-known-good fallback, both plain code.
 """
 
 import logging
+import re
 from collections.abc import AsyncGenerator
 
 from google.adk.agents import Agent, BaseAgent
@@ -249,28 +250,59 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
     fmt = ctx.state.get(state_keys.CURRENT_FORMAT, "drawio")
     calibration = _CALIBRATIONS.get(fmt, DRAWIO_CALIBRATION)
     candidate = ctx.state.get(state_keys.GENERATED_CANDIDATE, "")
+    inventory = ctx.state.get(state_keys.IMAGE_INVENTORY)
 
-    return "\n\n".join([
+    parts = [
         f"You judge whether {fmt} diagram source text is syntactically valid. "
         "You do not have a real parser -- reason about the syntax carefully "
         "against the calibration examples below, the same way an experienced "
         "engineer would proofread it.",
         calibration,
-        "Candidate to judge:\n" + candidate,
-        "Report only REAL syntax problems:\n"
-        "- Every error message MUST quote the exact offending line from the "
-        "candidate, copied verbatim. If you cannot point to a specific line "
-        "that breaks a rule, do not report the error.\n"
+    ]
+
+    # Fidelity check: syntax-only judging was observed to pass candidates
+    # that silently dropped edges from the source image -- the transcription
+    # is the only place "what should be there" is written down, so without
+    # it here the model has nothing to compare the candidate against.
+    if inventory:
+        parts.append(
+            "This diagram was generated (or edited) from an attached image. "
+            "Below is an exhaustive transcription of everything visible in "
+            "it. Check the candidate against the transcription IN ADDITION "
+            "to syntax: every component, edge, and group the transcription "
+            "lists must appear in the candidate.\n\n"
+            "Transcription of the source image:\n" + inventory
+        )
+
+    parts.append("Candidate to judge:\n" + candidate)
+
+    report_rules = [
+        "Report only REAL problems:",
+        "- Every syntax error message MUST quote the exact offending line "
+        "from the candidate, copied verbatim. If you cannot point to a "
+        "specific line that breaks a rule, do not report the error.",
+    ]
+    if inventory:
+        report_rules.append(
+            "- Every fidelity error (a component, edge, or group listed in "
+            "the transcription but missing from the candidate) MUST name "
+            "the exact missing item as written in the transcription."
+        )
+    report_rules.extend([
         "- Never report style or layout opinions as errors: whether a "
         "participant is inside a box, which box it is in, ordering "
         "preferences, naming choices -- none of these are errors as long as "
-        "the syntax rules hold.\n"
-        "- severity is \"fatal\" only for problems that would break "
-        "rendering; use \"warning\" for anything less certain.\n"
+        "the syntax rules hold.",
+        "- severity is \"fatal\" for problems that would break rendering, "
+        + ("or for a missing item from the transcription; " if inventory else "")
+        + "use \"warning\" for anything less certain.",
         "- If genuinely nothing is wrong, or you are unsure whether "
         "something is wrong, return valid=true with an empty errors list -- "
         "a false alarm is worse than a miss here.",
     ])
+    parts.append("\n".join(report_rules))
+
+    return "\n\n".join(parts)
 
 
 def build_validator_agent(name: str = "validate") -> Agent:
@@ -285,18 +317,88 @@ def build_validator_agent(name: str = "validate") -> Agent:
     )
 
 
+# Belt-and-braces completeness gate, counted in code rather than judged by
+# the AI Validator (which only has the inventory above as best-effort
+# guidance, not a hard rule): if the candidate has fewer edges than the
+# transcriber counted in the source image, something got dropped during
+# generation regardless of whether the AI Validator noticed. Counts, not
+# identity-matching, deliberately -- matching transcribed labels against
+# generated node ids/aliases is not reliable enough to gate on, but a lower
+# count is unambiguous evidence of loss.
+_MERMAID_ARROW_RE = re.compile(r"-{1,2}>{1,2}|-x|--x|-\)|--\)", re.IGNORECASE)
+_DRAWIO_EDGE_RE = re.compile(r'<mxCell\b[^>]*\bedge="1"')
+
+
+def _count_inventory_edges(inventory: str) -> int:
+    """Counts lines under the transcriber's EDGES: section (image_transcriber.py)."""
+    section = None
+    count = 0
+    for line in inventory.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        header = s.rstrip(":").upper()
+        if header in {"COMPONENTS", "EDGES", "GROUPS", "NOTES"}:
+            section = header
+            continue
+        if section == "EDGES":
+            count += 1
+    return count
+
+
+def _count_candidate_edges(candidate: str, fmt: str) -> int:
+    if fmt == "drawio":
+        return len(_DRAWIO_EDGE_RE.findall(candidate))
+    return sum(1 for line in candidate.splitlines() if _MERMAID_ARROW_RE.search(line))
+
+
+def _apply_edge_count_gate(state, result: dict) -> dict:
+    """Downgrades `result` to invalid if the candidate lost edges vs. the
+    source image's transcription. Returns `result` unchanged when there is
+    no image this turn (state_keys.IMAGE_INVENTORY is None)."""
+    inventory = state.get(state_keys.IMAGE_INVENTORY)
+    if not inventory:
+        return result
+
+    fmt = state.get(state_keys.CURRENT_FORMAT, "drawio")
+    candidate = state.get(state_keys.GENERATED_CANDIDATE, "")
+    expected = _count_inventory_edges(inventory)
+    actual = _count_candidate_edges(candidate, fmt)
+    if actual >= expected:
+        return result
+
+    result = dict(result)
+    errors = list(result.get("errors") or [])
+    errors.append({
+        "message": (
+            f"The source image's transcription lists {expected} edges, but "
+            f"the candidate diagram only has {actual}. Re-examine the "
+            "transcription earlier in this conversation and add every "
+            "missing connection -- do not drop any."
+        ),
+        "severity": "fatal",
+    })
+    result["valid"] = False
+    result["errors"] = errors
+    return result
+
+
 class LoopExitGate(BaseAgent):
     """Reads the Validator's judgment and ends the LoopAgent early on success.
 
     Plain code, deliberately: this is loop-control plumbing, not diagram
     judgment, so it stays a hard guarantee even though validation itself
-    (validate.py, above) is heuristic.
+    (validate.py, above) is heuristic. The edge-count gate applied here is
+    the same principle extended to completeness: a deterministic count,
+    not another AI judgment, is what actually forces a repair iteration.
     """
 
     async def _run_async_impl(
         self, ctx: InvocationContext
     ) -> AsyncGenerator[Event, None]:
         result = ctx.session.state.get(state_keys.VALIDATION_RESULT) or {}
+        result = _apply_edge_count_gate(ctx.session.state, result)
+        ctx.session.state[state_keys.VALIDATION_RESULT] = result
         is_valid = not is_validation_failure(result)
         fmt = ctx.session.state.get(state_keys.CURRENT_FORMAT, "unknown")
         attempt = ctx.session.state.get(state_keys.REPAIR_ATTEMPTS, 0) + 1

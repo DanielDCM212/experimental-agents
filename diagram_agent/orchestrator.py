@@ -479,6 +479,7 @@ class RecipeRouter(BaseAgent):
         tc.state[state_keys.ROUTED_REQUEST] = request
         args: dict = {"request": request}
         attachments = _image_parts(ctx.user_content)
+        inventory = ""
         if attachments:
             inventory = str(
                 await self.transcriber_tool.run_async(
@@ -502,6 +503,11 @@ class RecipeRouter(BaseAgent):
                     f"{inventory}"
                 )
             args["attachments"] = attachments
+        # Stashed so Validate (and its code-enforced edge-count gate) can
+        # check the candidate for completeness, not just syntax -- cleared to
+        # None on turns with no image so a stale inventory from an earlier
+        # turn never gets checked against an unrelated text-only edit.
+        tc.state[state_keys.IMAGE_INVENTORY] = inventory or None
         result = await tool.run_async(args=args, tool_context=tc)
         valid = not is_validation_failure(
             tc.state.get(state_keys.VALIDATION_RESULT)

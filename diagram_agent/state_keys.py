@@ -11,6 +11,12 @@ PENDING_CHANGE = "pending_change"        # Advisor's proposed change, awaiting "
 
 GROUNDING_CONTEXT = "grounding_context"  # Ground step's broad-query answer (§5)
 
+IMAGE_INVENTORY = "image_inventory"      # transcriber's component/edge/group inventory
+                                          # for the image attached on the current turn --
+                                          # None once no image is attached, so a stale
+                                          # inventory from an earlier turn never leaks into
+                                          # an unrelated text-only edit
+
 DIAGRAM_CACHE = "diagram_cache"          # dict[input_hash] -> cached diagram text (D2)
 
 ROUTE_DECISION = "route_decision"        # route classifier's typed verdict (RouteDecision)
