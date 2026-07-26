@@ -270,7 +270,10 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
             "Below is an exhaustive transcription of everything visible in "
             "it. Check the candidate against the transcription IN ADDITION "
             "to syntax: every component, edge, and group the transcription "
-            "lists must appear in the candidate.\n\n"
+            "lists must appear in the candidate, AND the candidate must not "
+            "contain any edge/message between two components whose "
+            "connection is not listed in the transcription -- an invented "
+            "edge is exactly as wrong as a missing one.\n\n"
             "Transcription of the source image:\n" + inventory
         )
 
@@ -284,9 +287,12 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
     ]
     if inventory:
         report_rules.append(
-            "- Every fidelity error (a component, edge, or group listed in "
-            "the transcription but missing from the candidate) MUST name "
-            "the exact missing item as written in the transcription."
+            "- Every fidelity error -- a component, edge, or group listed "
+            "in the transcription but missing from the candidate, OR an "
+            "edge/message present in the candidate that connects two "
+            "components in a way the transcription does not list -- MUST "
+            "name the exact item as written in the transcription (for an "
+            "extra edge, name the two components it wrongly connects)."
         )
     report_rules.extend([
         "- Never report style or layout opinions as errors: whether a "
@@ -294,7 +300,7 @@ def _build_instruction(ctx: ReadonlyContext) -> str:
         "preferences, naming choices -- none of these are errors as long as "
         "the syntax rules hold.",
         "- severity is \"fatal\" for problems that would break rendering, "
-        + ("or for a missing item from the transcription; " if inventory else "")
+        + ("or for a missing or invented item vs. the transcription; " if inventory else "")
         + "use \"warning\" for anything less certain.",
         "- If genuinely nothing is wrong, or you are unsure whether "
         "something is wrong, return valid=true with an empty errors list -- "
@@ -319,12 +325,13 @@ def build_validator_agent(name: str = "validate") -> Agent:
 
 # Belt-and-braces completeness gate, counted in code rather than judged by
 # the AI Validator (which only has the inventory above as best-effort
-# guidance, not a hard rule): if the candidate has fewer edges than the
-# transcriber counted in the source image, something got dropped during
-# generation regardless of whether the AI Validator noticed. Counts, not
-# identity-matching, deliberately -- matching transcribed labels against
-# generated node ids/aliases is not reliable enough to gate on, but a lower
-# count is unambiguous evidence of loss.
+# guidance, not a hard rule): if the candidate's edge count doesn't match
+# what the transcriber counted in the source image, something got dropped
+# or invented during generation regardless of whether the AI Validator
+# noticed. Counts, not identity-matching, deliberately -- matching
+# transcribed labels against generated node ids/aliases is not reliable
+# enough to gate on, but a count mismatch in either direction is
+# unambiguous evidence something is wrong.
 _MERMAID_ARROW_RE = re.compile(r"-{1,2}>{1,2}|-x|--x|-\)|--\)", re.IGNORECASE)
 _DRAWIO_EDGE_RE = re.compile(r'<mxCell\b[^>]*\bedge="1"')
 
@@ -353,9 +360,11 @@ def _count_candidate_edges(candidate: str, fmt: str) -> int:
 
 
 def _apply_edge_count_gate(state, result: dict) -> dict:
-    """Downgrades `result` to invalid if the candidate lost edges vs. the
-    source image's transcription. Returns `result` unchanged when there is
-    no image this turn (state_keys.IMAGE_INVENTORY is None)."""
+    """Downgrades `result` to invalid if the candidate's edge count doesn't
+    exactly match the source image's transcription -- too few means
+    something was dropped, too many means something was invented. Returns
+    `result` unchanged when there is no image this turn
+    (state_keys.IMAGE_INVENTORY is None)."""
     inventory = state.get(state_keys.IMAGE_INVENTORY)
     if not inventory:
         return result
@@ -364,17 +373,22 @@ def _apply_edge_count_gate(state, result: dict) -> dict:
     candidate = state.get(state_keys.GENERATED_CANDIDATE, "")
     expected = _count_inventory_edges(inventory)
     actual = _count_candidate_edges(candidate, fmt)
-    if actual >= expected:
+    if actual == expected:
         return result
 
     result = dict(result)
     errors = list(result.get("errors") or [])
+    direction = (
+        "add every missing connection -- do not drop any"
+        if actual < expected
+        else "remove every connection that is not listed in the "
+        "transcription -- do not invent any"
+    )
     errors.append({
         "message": (
             f"The source image's transcription lists {expected} edges, but "
-            f"the candidate diagram only has {actual}. Re-examine the "
-            "transcription earlier in this conversation and add every "
-            "missing connection -- do not drop any."
+            f"the candidate diagram has {actual}. Re-examine the "
+            f"transcription earlier in this conversation and {direction}."
         ),
         "severity": "fatal",
     })

@@ -37,6 +37,14 @@ EDGES:
 - Trace each line patiently from one end to the other before writing it
   down. Do not skip any line, even short ones or ones that cross other
   lines. Count the lines you see and make sure you wrote that many.
+- Only report a connection if you can visually trace an actual drawn
+  line/arrow between the two components, start to end. Two boxes being
+  close together, aligned, or logically related is NOT evidence of an
+  edge -- do not infer a connection that has no drawn line.
+- When a line crosses other lines, follow that one line's path carefully
+  to its true endpoint rather than assuming it connects to whichever box
+  is nearest. If you genuinely cannot tell where a line ends, write it
+  down with "[uncertain endpoint]" rather than guessing a plausible pair.
 
 GROUPS:
 - every container/boundary rectangle that encloses other components, one per

@@ -7,3 +7,15 @@ dependencies = [
     "litellm>=1.93.0",
     "sse-starlette>=3.4.6",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "llm: exercises a real local model (slow, non-deterministic, requires Ollama running) -- excluded by default",
+]
+addopts = "-m 'not llm'"
