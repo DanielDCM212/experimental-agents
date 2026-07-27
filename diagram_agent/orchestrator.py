@@ -312,6 +312,39 @@ def build_responder() -> Agent:
 
 
 # --------------------------------------------------------------------------
+# A2A loop prevention: this app can itself be called remotely (see
+# diagram_agent/server.py), including by the knowledge agent it also calls
+# out to (grounded_generation.py, advisor.py) -- an unguarded round trip
+# would call straight back into whatever is already waiting on this request.
+# --------------------------------------------------------------------------
+
+_KNOWLEDGE_AGENT_CALLER_ID = "knowledge_agent"
+
+
+def _detect_knowledge_agent_caller(callback_context):
+    """before_agent_callback: lifts the A2A caller-identity flag into session
+    state.
+
+    The calling side (mock_knowledge_agent/diagram_connector.py) stamps
+    request-level A2A metadata via RemoteA2aAgent's a2a_request_meta_provider.
+    ADK surfaces that as run_config.custom_metadata["a2a_metadata"] on the
+    InvocationContext -- but run_config does NOT survive the AgentTool
+    boundary every diagram pipeline is invoked through (agent_tool.py's
+    sub-runner builds a fresh Runner with no run_config), so it has to be
+    copied into session state here, at the root agent, before any pipeline
+    runs -- state is exactly what already crosses that boundary today (see
+    IMAGE_INVENTORY, DRILLDOWN_COUNT).
+    """
+    run_config = getattr(callback_context._invocation_context, "run_config", None)
+    a2a_metadata = (getattr(run_config, "custom_metadata", None) or {}).get(
+        "a2a_metadata"
+    ) or {}
+    if a2a_metadata.get("caller_agent") == _KNOWLEDGE_AGENT_CALLER_ID:
+        callback_context.state[state_keys.CALLER_IS_KNOWLEDGE_AGENT] = True
+    return None
+
+
+# --------------------------------------------------------------------------
 # The Router: the code half. Recipes and the plan-mode override are `if`
 # statements now, not prose rules a model can ignore.
 # --------------------------------------------------------------------------
@@ -368,6 +401,16 @@ class RecipeRouter(BaseAgent):
             ctx.user_content
         )
 
+        if ctx.session.state.get(state_keys.CALLER_IS_KNOWLEDGE_AGENT):
+            # Loop prevention: diagram_from_knowledge, knowledge_question, and
+            # architecture_discussion all reach back into the knowledge agent
+            # (grounded_generation.py, the knowledge_tool branch below,
+            # advisor.py). diagram_inline is the only recipe that never does
+            # -- inline_pipeline is built with no generate_tools
+            # (build_orchestrator, below) -- and matches this caller's only
+            # real use case: a diagram request with the info already inline.
+            recipe = "diagram_inline"
+
         if recipe == "knowledge_question":
             actions = EventActions()
             tc = Context(ctx, event_actions=actions)
@@ -416,6 +459,19 @@ class RecipeRouter(BaseAgent):
     ) -> AsyncGenerator[Event, None]:
         action = decision.get("action") or "refine"
         pending = ctx.session.state.get(state_keys.PENDING_CHANGE)
+
+        # Same loop prevention as _dispatch_main, belt-and-braces: a fresh
+        # A2A session starts in MODE="idle" so this branch shouldn't normally
+        # be reachable for this caller, but "refine" (and a bare "approve"
+        # with nothing pending) falls through to the advisor below, which
+        # holds its own knowledge connector tool (advisor.py:106).
+        would_reach_advisor = action == "refine" or (action == "approve" and not pending)
+        if ctx.session.state.get(state_keys.CALLER_IS_KNOWLEDGE_AGENT) and would_reach_advisor:
+            yield _model_event(
+                self.name,
+                "Architecture discussion is not available for this caller.",
+            )
+            return
 
         if action == "approve" and pending:
             result_text, valid, pipeline_actions = await self._run_pipeline(
@@ -605,6 +661,7 @@ def build_orchestrator() -> RecipeRouter:
             "Top-level entrypoint: classifies each turn with a typed AI "
             "decision, then dispatches to the right recipe in code."
         ),
+        before_agent_callback=_detect_knowledge_agent_caller,
         sub_agents=[route_classifier, plan_classifier, advisor, responder],
         route_classifier=route_classifier,
         plan_classifier=plan_classifier,

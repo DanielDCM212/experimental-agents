@@ -9,6 +9,12 @@ REPAIR_ATTEMPTS = "repair_attempts"      # loop-local retry counter
 MODE = "mode"                            # "idle" | "plan" (D4)
 PENDING_CHANGE = "pending_change"        # Advisor's proposed change, awaiting "apply"
 
+CALLER_IS_KNOWLEDGE_AGENT = "caller_is_knowledge_agent"  # set by
+                                          # orchestrator._detect_knowledge_agent_caller
+                                          # from A2A request metadata -- loop prevention,
+                                          # since the knowledge agent itself can call this
+                                          # app and must never be called back
+
 GROUNDING_CONTEXT = "grounding_context"  # Ground step's broad-query answer (§5)
 
 IMAGE_INVENTORY = "image_inventory"      # transcriber's component/edge/group inventory
